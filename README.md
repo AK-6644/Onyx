@@ -30,4 +30,4 @@ Onyx/ onyx_core.py the brain: tools, guardrail tiers, Groq calls onyx_bridge.py 
 
 ## License
 
-Personal project, provided as-is.
+MIT — see [LICENSE](LICENSE).
