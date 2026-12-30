@@ -1,0 +1,24 @@
+# --- secrets: NEVER commit these ---
+.env
+.env.*
+*.key
+
+# --- Rust build output (huge) ---
+src-tauri/target/
+src-tauri/gen/
+
+# --- Python ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# --- patch backups ---
+*.bak_*
+*.bak
+
+# --- editor / OS junk ---
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

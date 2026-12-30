@@ -1,0 +1,643 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+# ---------------------------------------------------------------------- config
+ROOT = Path(__file__).resolve().parent
+
+
+def _load_env():
+    f = ROOT / ".env"
+    if not f.exists():
+        return
+    for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_env()
+
+API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+MODEL = os.getenv("ONYX_MODEL", "openai/gpt-oss-120b").strip()
+HOTKEY = os.getenv("ONYX_HOTKEY", "<ctrl>+<alt>+o").strip()
+MAX_STEPS = int(os.getenv("ONYX_MAX_STEPS", "15"))
+TIMEOUT = int(os.getenv("ONYX_CMD_TIMEOUT", "180"))
+BASE_URL = "https://api.groq.com/openai/v1"
+
+ONYX_DIR = Path.home() / ".onyx"
+BACKUPS = ONYX_DIR / "backups"
+DB_PATH = ONYX_DIR / "onyx.db"
+
+
+def is_admin() -> bool:
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------------ storage
+_lock = threading.Lock()
+_conn = None
+
+
+def db():
+    global _conn
+    if _conn is None:
+        ONYX_DIR.mkdir(parents=True, exist_ok=True)
+        _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        _conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL,
+                tool TEXT, args TEXT, tier TEXT, approved INTEGER, result TEXT);
+            CREATE TABLE IF NOT EXISTS packages(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL, manager TEXT, name TEXT);
+            CREATE TABLE IF NOT EXISTS facts(key TEXT PRIMARY KEY, value TEXT, ts REAL);
+            CREATE TABLE IF NOT EXISTS fixes(id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL, problem TEXT, solution TEXT);
+            """
+        )
+        _conn.commit()
+    return _conn
+
+
+def log_action(tool, args, tier, approved, result):
+    with _lock:
+        c = db()
+        c.execute(
+            "INSERT INTO audit(ts,tool,args,tier,approved,result) VALUES(?,?,?,?,?,?)",
+            (time.time(), tool, json.dumps(args, ensure_ascii=False)[:2000], tier,
+             int(bool(approved)), str(result)[:3000]),
+        )
+        c.commit()
+
+
+def recent_actions(limit=20):
+    with _lock:
+        rows = db().execute(
+            "SELECT ts,tool,tier,approved,result FROM audit ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    if not rows:
+        return "No actions recorded yet."
+    return "\n".join(
+        f"[{time.strftime('%H:%M:%S', time.localtime(ts))}] {t} ({tier}/{'ok' if ok else 'DENIED'}) -> {str(r)[:200]}"
+        for ts, t, tier, ok, r in rows
+    )
+
+
+def remember(key, value):
+    with _lock:
+        c = db()
+        c.execute(
+            "INSERT INTO facts(key,value,ts) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, ts=excluded.ts",
+            (key, value, time.time()),
+        )
+        c.commit()
+
+
+def recall(key=""):
+    with _lock:
+        if key:
+            row = db().execute("SELECT value FROM facts WHERE key=?", (key,)).fetchone()
+            return row[0] if row else f"Nothing stored under '{key}'."
+        rows = db().execute("SELECT key,value FROM facts ORDER BY ts DESC LIMIT 40").fetchall()
+    return "\n".join(f"{k}: {v}" for k, v in rows) or "No facts stored yet."
+
+
+def save_fix(problem, solution):
+    with _lock:
+        c = db()
+        c.execute("INSERT INTO fixes(ts,problem,solution) VALUES(?,?,?)",
+                  (time.time(), problem, solution))
+        c.commit()
+
+
+def find_fix(problem):
+    words = [w for w in problem.lower().split() if len(w) > 3]
+    with _lock:
+        rows = db().execute("SELECT problem,solution FROM fixes ORDER BY id DESC LIMIT 200").fetchall()
+    scored = []
+    for p, s in rows:
+        text = (p + " " + s).lower()
+        score = sum(1 for w in words if w in text)
+        if score:
+            scored.append((score, p, s))
+    scored.sort(reverse=True)
+    return "\n\n".join(f"Problem: {p}\nFix: {s}" for _, p, s in scored[:5]) or "No matching past fixes."
+
+
+# ------------------------------------------------------------------- policy
+GREEN, YELLOW, ORANGE, RED = "green", "yellow", "orange", "red"
+
+TOOL_TIERS = {
+    "read_file": GREEN, "list_dir": GREEN, "system_info": GREEN, "list_processes": GREEN,
+    "web_search": GREEN, "remember": GREEN, "recall": GREEN, "save_fix": GREEN,
+    "find_fix": GREEN, "recent_actions": GREEN,
+    "write_file": YELLOW, "install_package": YELLOW, "installed_packages": GREEN,
+    "run_elevated": ORANGE, "kill_process": ORANGE,
+}
+
+GREEN_PATTERNS = [
+    r"^(dir|ls|gci|get-childitem)\b", r"^get-[a-z]+\b", r"^tasklist\b", r"^ipconfig\b",
+    r"^systeminfo\b", r"^whoami\b", r"^hostname\b", r"^netstat\b", r"^ping\b",
+    r"^nslookup\b", r"^tracert\b", r"^(pip|pip3)\s+(list|show|freeze|--version)\b",
+    r"^(winget|choco|npm)\s+list\b", r"^where\b", r"^type\b", r"^cat\b", r"^echo\b",
+    r"^sc\s+query\b", r"^net\s+start\b", r"^git\s+(status|log|diff|branch|remote)\b",
+    r"^(node|python|py|git|ffmpeg|java|dotnet|winget|pip)\s+(-v|--version|-version|version)\b",
+]
+
+ORANGE_PATTERNS = [
+    (r"\b(install|uninstall|upgrade|update)\b", "installs/removes software"),
+    (r"^set-[a-z]+", "changes a system setting"),
+    (r"^(new-item|mkdir|md|ni)\b", "creates files or folders"),
+    (r"^(copy|copy-item|cp|move|move-item|mv|xcopy|robocopy)\b", "copies or moves files"),
+    (r"^(ren|rename-item)\b", "renames files"),
+    (r"^(restart-[a-z]+|shutdown|stop-computer)\b", "restarts or powers off"),
+    (r"^(start-service|stop-service|restart-service|sc\s+(start|stop|config))\b", "controls a service"),
+    (r"^set-executionpolicy\b", "changes execution policy"),
+    (r"^(takeown|icacls)\b", "changes ownership/permissions"),
+    (r"^(reg\s+add|set-itemproperty)\b", "modifies the registry"),
+    (r"^netsh\s+(advfirewall|firewall)\s+add\b", "adds a firewall rule"),
+    (r"^schtasks\b", "manages scheduled tasks"),
+    (r"^(rm|remove-item|del|erase|rmdir|rd)\b", "deletes files or folders"),
+    (r"^(sfc|dism)\b", "repairs Windows system files"),
+    (r"^(chkdsk|defrag|optimize-volume)\b", "touches disk integrity"),
+]
+
+RED_PATTERNS = [
+    (r"^format\b", "formats a disk"),
+    (r"\bdiskpart\b", "raw disk manipulation"),
+    (r"\bcipher\s+/w", "wipes free disk space"),
+    (r"\breg\s+delete\b", "deletes registry keys"),
+    (r"(remove-item|ri|rm|del)\b.*\b(hklm|hkcu|hkcr|hku|hkcc):", "deletes registry keys"),
+    (r"remove-itemproperty\b.*hklm", "deletes machine-wide registry values"),
+    (r"disable-[a-z]*\s*(defender|firewall|antivirus)", "disables security software"),
+    (r"set-mppreference\b.*disable", "disables Windows Defender"),
+    (r"add-mppreference\b.*exclusion", "adds a Defender exclusion"),
+    (r"netsh\s+advfirewall\s+set\b.*state\s+off", "turns off the firewall"),
+    (r"\bbcdedit\b", "modifies boot configuration"),
+    (r"vssadmin\b.*delete", "deletes shadow copies"),
+    (r"wevtutil\b.*\bcl\b", "clears the event logs"),
+    (r"(curl|wget|iwr|invoke-webrequest).*\|\s*(bash|sh|iex|invoke-expression)",
+     "pipes a download into execution"),
+    (r"invoke-expression\b.*(http|download)", "executes downloaded content"),
+    (r"^(shutdown|stop-computer|restart-computer)\b.*(/s|/r|-force|-f)", "forcibly restarts"),
+    (r"stop-service\b.*(windefend|wuauserv|eventlog|mpssvc)", "stops a critical service"),
+]
+
+_DELETE_VERB = r"(^|[;&|]\s*)(rm|remove-item|del|erase|rmdir|rd)\b"
+_DELETE_FLAG = r"(-recurse\b|-rf\b|-r\b|/s\b)"
+_DANGER_TARGET = r"""c:\\(?=[\s"']|$)|c:\\\*|c:\\windows\b|c:\\users(?=[\s"']|$)|system32\b|program files\b|\s/\s*$"""
+
+
+def _dangerous_delete(c):
+    return bool(re.search(_DELETE_VERB, c) and re.search(_DELETE_FLAG, c) and re.search(_DANGER_TARGET, c))
+
+
+def classify_command(cmd):
+    c = " ".join(cmd.strip().lower().split())
+    if not c:
+        return GREEN, "empty command"
+    c = re.sub(r"\breg\.exe\b", "reg", c)
+    c = re.sub(r"\bsc\.exe\b", "sc", c)
+    for pat, reason in RED_PATTERNS:
+        if re.search(pat, c):
+            return RED, reason
+    if _dangerous_delete(c):
+        return RED, "recursive delete targeting a system path"
+    for pat, reason in ORANGE_PATTERNS:
+        if re.search(pat, c):
+            return ORANGE, reason
+    for pat in GREEN_PATTERNS:
+        if re.match(pat, c):
+            return GREEN, "read-only inspection"
+    return ORANGE, "command could change the system"
+
+
+def classify(tool, args):
+    if tool == "run_command":
+        return classify_command(str(args.get("command", "")))
+    if tool == "run_elevated":
+        t, r = classify_command(str(args.get("command", "")))
+        if t == GREEN:
+            return ORANGE, "runs a command as Administrator"
+        return t, r
+    if tool == "install_package":
+        if str(args.get("manager", "")).lower() not in ("winget", "choco", "pip", "npm"):
+            return ORANGE, "unknown package manager"
+        return YELLOW, "installs a package"
+    if tool == "write_file":
+        return YELLOW, "writes a file (backup first)"
+    return TOOL_TIERS.get(tool, ORANGE), ""
+
+
+def backup_file(path):
+    src = Path(path).expanduser()
+    if not src.exists() or not src.is_file():
+        return None
+    BACKUPS.mkdir(parents=True, exist_ok=True)
+    dest = BACKUPS / f"{time.strftime('%Y%m%d-%H%M%S')}__{src.name}"
+    try:
+        shutil.copy2(src, dest)
+        return str(dest)
+    except Exception:
+        return None
+
+
+# -------------------------------------------------------------------- tools
+IMPL = {}
+
+
+def tool(name):
+    def deco(fn):
+        IMPL[name] = fn
+        return fn
+    return deco
+
+
+def execute(name, args):
+    fn = IMPL.get(name)
+    if fn is None:
+        return f"Unknown tool: {name}"
+    try:
+        return str(fn(args or {}))
+    except Exception as exc:
+        return f"ERROR in {name}: {type(exc).__name__}: {exc}"
+
+
+def _ps(command, cwd=None, timeout=None):
+    return subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout or TIMEOUT, cwd=cwd or str(Path.home()),
+    )
+
+
+def _fmt(p):
+    out = (p.stdout or "").strip()[:8000]
+    err = (p.stderr or "").strip()[:3000]
+    body = out or "(no output)"
+    if err:
+        body += "\n[stderr]\n" + err
+    return f"exit_code={p.returncode}\n{body}"
+
+
+@tool("run_command")
+def _run_command(a):
+    try:
+        return _fmt(_ps(a["command"], a.get("cwd")))
+    except subprocess.TimeoutExpired:
+        return f"TIMEOUT after {TIMEOUT}s"
+
+
+@tool("run_elevated")
+def _run_elevated(a):
+    out = Path(tempfile.gettempdir()) / f"onyx_elev_{int(time.time())}.txt"
+    inner = f"& {{ {a['command']} }} *> '{out}'".replace("'", "''")
+    launch = ("Start-Process -FilePath powershell -Verb RunAs -Wait -WindowStyle Hidden "
+              f"-ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}'")
+    try:
+        p = _ps(launch)
+        if p.returncode != 0:
+            return "Elevation failed / UAC declined: " + p.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return "Elevated command timed out."
+    for _ in range(20):
+        if out.exists() and out.stat().st_size:
+            txt = out.read_text(encoding="utf-8", errors="replace")[:8000]
+            out.unlink(missing_ok=True)
+            return "[elevated]\n" + txt
+        time.sleep(0.25)
+    return "[elevated] no output"
+
+
+@tool("kill_process")
+def _kill_process(a):
+    import psutil
+    t = str(a["name_or_pid"])
+    killed = []
+    if t.isdigit():
+        p = psutil.Process(int(t)); p.kill(); killed.append(p.name())
+    else:
+        for p in psutil.process_iter(["pid", "name"]):
+            if t.lower() in (p.info["name"] or "").lower():
+                try:
+                    p.kill(); killed.append(p.info["name"])
+                except Exception:
+                    pass
+    return "Killed: " + (", ".join(killed) or "nothing matched")
+
+
+@tool("read_file")
+def _read_file(a):
+    p = Path(a["path"]).expanduser()
+    if not p.exists():
+        return f"Not found: {p}"
+    if p.is_dir():
+        return f"{p} is a directory - use list_dir."
+    if p.stat().st_size > 2_000_000:
+        return f"{p} is too large ({p.stat().st_size / 1e6:.1f} MB)"
+    txt = p.read_text(encoding="utf-8", errors="replace")
+    lim = int(a.get("max_chars", 12000))
+    return f"--- {p} ---\n" + (txt[:lim] + "\n...[truncated]" if len(txt) > lim else txt)
+
+
+@tool("write_file")
+def _write_file(a):
+    p = Path(a["path"]).expanduser()
+    b = backup_file(str(p))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(a["content"], encoding="utf-8")
+    return f"Wrote {len(a['content'])} chars to {p}" + (f" (backup: {b})" if b else " (new file)")
+
+
+@tool("list_dir")
+def _list_dir(a):
+    p = Path(a.get("path", "~")).expanduser()
+    if not p.exists():
+        return f"No such directory: {p}"
+    rows = []
+    for e in sorted(p.iterdir(), key=lambda x: (x.is_file(), x.name.lower()))[:200]:
+        try:
+            rows.append(f"[DIR ] {e.name}" if e.is_dir() else f"[FILE] {e.name} ({e.stat().st_size:,} b)")
+        except Exception:
+            pass
+    return f"{p}\n" + "\n".join(rows)
+
+
+PKG_CMD = {
+    "winget": ["winget", "install", "--accept-package-agreements", "--accept-source-agreements", "--silent"],
+    "choco": ["choco", "install", "-y"],
+    "pip": ["python", "-m", "pip", "install"],
+    "npm": ["npm", "install", "-g"],
+}
+
+
+@tool("install_package")
+def _install_package(a):
+    mgr, name = str(a.get("manager", "")).lower(), str(a.get("name", "")).strip()
+    if mgr not in PKG_CMD:
+        return f"Unsupported manager '{mgr}'."
+    if not name or any(c in name for c in ";&|"):
+        return "Refused: unsafe package name."
+    try:
+        p = subprocess.run(PKG_CMD[mgr] + [name], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=max(TIMEOUT, 600))
+    except FileNotFoundError:
+        return f"{mgr} is not installed."
+    except subprocess.TimeoutExpired:
+        return "install timed out"
+    with _lock:
+        c = db()
+        c.execute("INSERT INTO packages(ts,manager,name) VALUES(?,?,?)", (time.time(), mgr, name))
+        c.commit()
+    return _fmt(p)
+
+
+@tool("installed_packages")
+def _installed_packages(a):
+    with _lock:
+        rows = db().execute("SELECT manager,name FROM packages ORDER BY id DESC LIMIT 50").fetchall()
+    return "\n".join(f"{m}: {n}" for m, n in rows) or "Nothing installed by Onyx yet."
+
+
+@tool("system_info")
+def _system_info(a):
+    import psutil
+    vm = psutil.virtual_memory()
+    d = psutil.disk_usage("C:\\" if os.name == "nt" else "/")
+    return "\n".join([
+        f"OS: {os.name} | admin: {is_admin()}",
+        f"CPU: {psutil.cpu_count(logical=True)} cores, {psutil.cpu_percent(interval=0.4):.0f}% in use",
+        f"RAM: {vm.used / 1e9:.1f}/{vm.total / 1e9:.1f} GB ({vm.percent:.0f}%)",
+        f"Disk: {d.used / 1e9:.1f}/{d.total / 1e9:.1f} GB ({d.percent:.0f}%)",
+    ])
+
+
+@tool("list_processes")
+def _list_processes(a):
+    import psutil
+    rows = []
+    for p in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            rows.append((p.info["memory_info"].rss, p.info["pid"], p.info["name"]))
+        except Exception:
+            pass
+    rows.sort(reverse=True)
+    return "\n".join(f"{pid:>6} {n:<30} {rss / 1e6:>7.1f} MB" for rss, pid, n in rows[:30])
+
+
+@tool("web_search")
+def _web_search(a):
+    import urllib.parse
+    import urllib.request
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(a["query"])
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+    titles = re.findall(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html)
+    snips = re.findall(r'class="result__snippet"[^>]*>(.*?)</a>', html, re.S)
+    clean = lambda s: re.sub(r"<[^>]+>", "", s).replace("&amp;", "&").strip()
+    out = [f"{i + 1}. {clean(t)}\n   {h}\n   {clean(snips[i])[:250] if i < len(snips) else ''}"
+           for i, (h, t) in enumerate(titles[:6])]
+    return "\n".join(out) or "No results."
+
+
+@tool("remember")
+def _remember(a):
+    remember(a["key"], a["value"]); return f"Saved: {a['key']}"
+
+
+@tool("recall")
+def _recall(a):
+    return recall(a.get("key", ""))
+
+
+@tool("save_fix")
+def _save_fix(a):
+    save_fix(a["problem"], a["solution"]); return "Fix recorded."
+
+
+@tool("find_fix")
+def _find_fix(a):
+    return find_fix(a["problem"])
+
+
+@tool("recent_actions")
+def _recent_actions(a):
+    return recent_actions(int(a.get("limit", 20)))
+
+
+def _fn(name, desc, props, req=None):
+    return {"type": "function", "function": {"name": name, "description": desc,
+            "parameters": {"type": "object", "properties": props, "required": req or []}}}
+
+
+S = {"type": "string"}
+I = {"type": "integer"}
+TOOL_SCHEMAS = [
+    _fn("run_command", "Run a PowerShell command on Windows 11.", {"command": S, "cwd": S}, ["command"]),
+    _fn("run_elevated", "Run a command as Administrator (fires UAC).", {"command": S}, ["command"]),
+    _fn("kill_process", "Kill a process by name or PID.", {"name_or_pid": S}, ["name_or_pid"]),
+    _fn("read_file", "Read a text file.", {"path": S, "max_chars": I}, ["path"]),
+    _fn("write_file", "Create/overwrite a file. Backup taken automatically.", {"path": S, "content": S}, ["path", "content"]),
+    _fn("list_dir", "List a directory.", {"path": S}),
+    _fn("install_package", "Install with winget/choco/pip/npm.",
+        {"manager": {"type": "string", "enum": ["winget", "choco", "pip", "npm"]}, "name": S}, ["manager", "name"]),
+    _fn("installed_packages", "What Onyx has installed.", {}),
+    _fn("system_info", "OS, CPU, RAM, disk, admin status.", {}),
+    _fn("list_processes", "Top 30 processes by memory.", {}),
+    _fn("web_search", "Search the web for errors and fixes.", {"query": S}, ["query"]),
+    _fn("remember", "Store a fact for later.", {"key": S, "value": S}, ["key", "value"]),
+    _fn("recall", "Read stored facts.", {"key": S}),
+    _fn("save_fix", "Save problem + working solution.", {"problem": S, "solution": S}, ["problem", "solution"]),
+    _fn("find_fix", "Look up past fixes.", {"problem": S}, ["problem"]),
+    _fn("recent_actions", "Recent audit log.", {"limit": I}),
+]
+
+# -------------------------------------------------------------------- agent
+SYSTEM_PROMPT = """You are Onyx, an autonomous assistant on the user's Windows 11 PC.
+Your job: diagnose problems, fix errors, install/repair packages, get things working.
+
+How to work:
+- One step at a time. Run a command, read the result, then decide the next step.
+- Shell is PowerShell on Windows 11. Use PowerShell syntax, never bash.
+- Read before you write: inspect files, logs and versions first.
+- Prefer the least destructive approach that works.
+- If a command fails, read the error and fix the cause. Do not retry the same command.
+- Some actions need the user's approval. If denied, do NOT work around it - explain and offer an alternative.
+- After fixing something, call save_fix. For weird errors, call web_search first.
+- Keep replies short and concrete. If unsure what the user wants, ask one short question.
+"""
+
+
+class Approval:
+    def __init__(self, payload):
+        self.payload = payload
+        self.event = threading.Event()
+        self.decision = False
+
+
+class Agent:
+    def __init__(self, emit):
+        from openai import OpenAI
+        if not API_KEY:
+            raise RuntimeError("GROQ_API_KEY missing - put it in .env next to onyx.py")
+        self.client = OpenAI(api_key=API_KEY, base_url=BASE_URL)
+        self.emit = emit
+        self.history = [{"role": "system", "content": SYSTEM_PROMPT}]
+        self._lock = threading.Lock()
+
+    def run(self, text):
+        with self._lock:
+            self.history.append({"role": "user", "content": text})
+            if len(self.history) > 42:
+                self.history = [self.history[0]] + self.history[-40:]
+            try:
+                self._loop()
+            finally:
+                self.emit({"type": "done"})
+
+    def reset(self):
+        with self._lock:
+            self.history = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    def _loop(self):
+        for step in range(MAX_STEPS):
+            self.emit({"type": "status", "text": f"thinking... ({step + 1}/{MAX_STEPS})"})
+            r = self.client.chat.completions.create(
+                model=MODEL, messages=self.history, tools=TOOL_SCHEMAS,
+                tool_choice="auto", temperature=0.2)
+            msg = r.choices[0].message
+            entry = {"role": "assistant", "content": msg.content or ""}
+            if msg.tool_calls:
+                entry["tool_calls"] = [
+                    {"id": t.id, "type": "function",
+                     "function": {"name": t.function.name, "arguments": t.function.arguments}}
+                    for t in msg.tool_calls]
+            self.history.append(entry)
+
+            if not msg.tool_calls:
+                self.emit({"type": "assistant", "text": (msg.content or "").strip()})
+                return
+            if msg.content and msg.content.strip():
+                self.emit({"type": "assistant", "text": msg.content.strip()})
+
+            for t in msg.tool_calls:
+                name = t.function.name
+                try:
+                    args = json.loads(t.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                self.emit({"type": "tool_call", "name": name, "args": args})
+                result = self._dispatch(name, args)
+                self.emit({"type": "tool_result", "name": name, "result": result})
+                self.history.append({"role": "tool", "tool_call_id": t.id, "content": result[:4000]})
+
+        self.emit({"type": "assistant", "text": f"Hit my {MAX_STEPS}-step limit. Say 'continue'."})
+
+    def _dispatch(self, name, args):
+        tier, reason = classify(name, args)
+        if tier in (ORANGE, RED):
+            req = Approval({"tool": name, "args": args, "tier": tier, "reason": reason})
+            self.emit({"type": "approval_request", "request": req})
+            if not req.event.wait(timeout=600) or not req.decision:
+                out = "DENIED by the user. Do not retry; explain and offer an alternative."
+                log_action(name, args, tier, False, out)
+                return out
+        out = execute(name, args)
+        log_action(name, args, tier, True, out)
+        return out
+
+
+# --------------------------------------------------------------------- main
+def cli():
+    def emit(ev):
+        k = ev.get("type")
+        if k == "assistant":
+            print("\nOnyx:", ev["text"])
+        elif k == "tool_call":
+            print(f"  > {ev['name']} {json.dumps(ev['args'])[:200]}")
+        elif k == "tool_result":
+            print("  < " + ev["result"][:500].replace("\n", "\n    "))
+        elif k == "approval_request":
+            req = ev["request"]; p = req.payload
+            print(f"\n[!] {p['tier'].upper()} {p['tool']}: {p.get('reason', '')}")
+            print("    " + json.dumps(p["args"])[:400])
+            ans = input("    Approve? [y/N] ").strip().lower()
+            if p["tier"] == RED and ans == "y":
+                req.decision = input("    Type CONFIRM: ").strip().upper() == "CONFIRM"
+            else:
+                req.decision = ans in ("y", "yes")
+            req.event.set()
+        elif k == "error":
+            print("ERROR:", ev["text"])
+
+    print(f"Onyx CLI | model: {MODEL} | admin: {is_admin()}")
+    agent = Agent(emit)
+    while True:
+        try:
+            text = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if text.lower() in ("exit", "quit"):
+            break
+        if text:
+            agent.run(text)
+
+
+if __name__ == "__main__":
+    cli()

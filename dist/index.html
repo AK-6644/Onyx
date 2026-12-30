@@ -1,0 +1,615 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Onyx</title>
+<style>
+  :root{
+    --bg:#05070d; --panel:rgba(18,22,34,.72); --panel2:rgba(12,16,26,.85);
+    --line:rgba(120,160,255,.16); --fg:#e8edf7; --dim:#7b89a5;
+    --cyan:#5eead4; --blue:#5b8def; --violet:#8b5cf6;
+    --green:#3ddc84; --yellow:#e8c547; --orange:#ff9f43; --red:#ff5c5c;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0}
+  body{
+    background:
+      radial-gradient(1100px 600px at 10% -10%, rgba(91,141,239,.20), transparent 60%),
+      radial-gradient(900px 520px at 110% 10%, rgba(139,92,246,.18), transparent 62%),
+      var(--bg);
+    color:var(--fg); font:14px/1.55 "Segoe UI",system-ui,-apple-system,sans-serif;
+    overflow:hidden; user-select:none;
+  }
+  #app{display:flex;height:100%}
+
+  /* ---------- sidebar ---------- */
+  #sidebar{
+    width:248px;flex:0 0 248px;display:flex;flex-direction:column;gap:10px;
+    padding:14px 12px;background:linear-gradient(180deg,rgba(14,18,28,.92),rgba(8,11,18,.92));
+    border-right:1px solid var(--line);
+  }
+  .brand{display:flex;align-items:center;gap:10px;padding:2px 4px 6px}
+  .logo{width:26px;height:26px;border-radius:8px;
+    background:conic-gradient(from 210deg,var(--blue),var(--violet),var(--cyan),var(--blue));
+    box-shadow:0 0 18px rgba(91,141,239,.45)}
+  .brand h1{font-size:16px;margin:0;letter-spacing:.5px;font-weight:700}
+  .brand small{color:var(--dim);font-size:11px}
+  #new-chat{
+    width:100%;padding:9px 12px;border-radius:10px;cursor:pointer;font:inherit;font-weight:600;
+    color:#eaf1ff;border:1px solid rgba(120,160,255,.30);
+    background:linear-gradient(135deg,rgba(91,141,239,.25),rgba(139,92,246,.22));
+  }
+  #new-chat:hover{border-color:rgba(120,160,255,.55);box-shadow:0 0 18px rgba(91,141,239,.25)}
+  #chat-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:4px;padding-right:2px}
+  .chat-item{
+    display:flex;align-items:center;gap:6px;padding:8px 10px;border-radius:9px;cursor:pointer;
+    border:1px solid transparent;color:#cbd5e8;
+  }
+  .chat-item:hover{background:rgba(120,160,255,.08);border-color:var(--line)}
+  .chat-item.active{background:linear-gradient(135deg,rgba(91,141,239,.22),rgba(139,92,246,.16));border-color:rgba(120,160,255,.35)}
+  .chat-name{flex:1;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .chat-item .icon{opacity:0;border:none;background:none;color:var(--dim);cursor:pointer;font-size:12px;padding:2px 4px;border-radius:5px}
+  .chat-item:hover .icon{opacity:.85}
+  .chat-item .icon:hover{background:rgba(255,255,255,.08);color:#fff}
+  .rename{flex:1;font:inherit;font-size:12.5px;background:#0b1120;color:var(--fg);
+    border:1px solid var(--blue);border-radius:6px;padding:2px 6px;outline:none}
+  .empty{color:var(--dim);font-size:12px;padding:10px 6px}
+  .side-foot{display:flex;align-items:center;gap:8px;padding-top:8px;border-top:1px solid var(--line)}
+  .side-foot .hint{color:var(--dim);font-size:11px;margin-left:auto;letter-spacing:.4px}
+
+  /* ---------- main ---------- */
+  #main{flex:1;display:flex;flex-direction:column;min-width:0}
+  header{display:flex;align-items:center;gap:12px;padding:12px 18px;border-bottom:1px solid var(--line);
+    background:linear-gradient(180deg,rgba(16,21,33,.7),transparent)}
+  #chat-title{font-weight:600;font-size:14px;max-width:38vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #mode{display:flex;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+  #mode button{border:none;background:transparent;color:var(--dim);font:inherit;font-size:12px;padding:5px 12px;cursor:pointer}
+  #mode button.on{background:linear-gradient(135deg,rgba(91,141,239,.30),rgba(139,92,246,.26));color:#eaf1ff}
+  .spacer{flex:1}
+  #dot{width:8px;height:8px;border-radius:50%;background:#3c4557}
+  #dot.on{background:var(--green);box-shadow:0 0 10px var(--green)}
+  #dot.busy{background:var(--yellow);box-shadow:0 0 10px var(--yellow);animation:pulse 1.1s infinite}
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  #status{color:var(--dim);font-size:12px}
+
+  main{flex:1;overflow-y:auto;padding:20px 18px;display:flex;flex-direction:column;gap:10px;user-select:text}
+  .msg{max-width:80%;padding:11px 14px;border-radius:14px;white-space:pre-wrap;word-wrap:break-word;
+    animation:rise .18s ease-out}
+  @keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .user{align-self:flex-end;background:linear-gradient(135deg,rgba(91,141,239,.30),rgba(139,92,246,.24));
+    border:1px solid rgba(120,160,255,.35)}
+  .bot{align-self:flex-start;background:var(--panel);border:1px solid var(--line);
+    box-shadow:0 8px 28px rgba(0,0,0,.25)}
+  .err{align-self:flex-start;background:rgba(60,18,20,.75);border:1px solid rgba(255,92,92,.45);color:#ffb4b4}
+  .sys{align-self:center;color:var(--dim);font-size:12px}
+  .tool{align-self:flex-start;max-width:80%;padding:7px 11px;font-size:12px;color:#9fb0c9;
+    background:rgba(10,14,22,.85);border:1px solid var(--line);border-left:3px solid var(--blue);
+    border-radius:9px;white-space:pre-wrap;word-wrap:break-word;
+    font-family:"Cascadia Mono",Consolas,monospace}
+  .tool.ok{border-left-color:var(--green)}
+  .tool.bad{border-left-color:var(--red)}
+
+  /* ---------- approval ---------- */
+  #approval{margin:0 18px 10px;padding:14px;border-radius:14px;border:1px solid var(--orange);
+    background:linear-gradient(180deg,rgba(40,26,12,.85),rgba(22,16,10,.9));
+    box-shadow:0 0 30px rgba(255,159,67,.12)}
+  #approval.red{border-color:var(--red);background:linear-gradient(180deg,rgba(46,16,17,.88),rgba(24,12,13,.92));
+    box-shadow:0 0 30px rgba(255,92,92,.15)}
+  #approval.hidden{display:none}
+  .ap-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  .tier{font-size:11px;font-weight:800;letter-spacing:1px;padding:2px 9px;border-radius:999px}
+  .tier.yellow{background:rgba(232,197,71,.18);color:var(--yellow)}
+  .tier.orange{background:rgba(255,159,67,.18);color:var(--orange)}
+  .tier.red{background:rgba(255,92,92,.18);color:var(--red)}
+  .ap-title{font-weight:600}
+  .ap-body{font-family:"Cascadia Mono",Consolas,monospace;font-size:12.5px;color:#d7e0f0;
+    background:rgba(6,9,15,.8);border:1px solid var(--line);border-radius:9px;
+    padding:9px 11px;white-space:pre-wrap;word-wrap:break-word;user-select:text}
+  .ap-hint{color:var(--dim);font-size:12px;margin:8px 0}
+  #ap-confirm-wrap{margin:8px 0}
+  #ap-confirm{width:100%;background:#0b0e16;color:var(--fg);border:1px solid var(--red);
+    border-radius:9px;padding:9px 11px;font:inherit;outline:none;letter-spacing:2px}
+  .ap-actions{display:flex;gap:8px;justify-content:flex-end}
+  #ap-approve{background:rgba(23,58,36,.9);border-color:rgba(61,220,132,.35)}
+  #ap-deny{background:rgba(42,26,26,.9);border-color:rgba(255,92,92,.3)}
+
+  /* ---------- composer ---------- */
+  footer{border-top:1px solid var(--line);padding:12px 18px 14px;
+    background:linear-gradient(0deg,rgba(12,16,26,.9),rgba(12,16,26,.4))}
+  #chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+  #chips:empty{display:none}
+  .chip{display:flex;align-items:center;gap:6px;font-size:12px;color:#cfe0ff;
+    background:rgba(91,141,239,.16);border:1px solid rgba(120,160,255,.3);border-radius:999px;padding:3px 10px}
+  .chip button{border:none;background:none;color:var(--dim);cursor:pointer;font-size:12px;padding:0}
+  #composer{display:flex;gap:8px;align-items:flex-end}
+  #input{flex:1;min-height:44px;max-height:150px;resize:none;outline:none;
+    background:rgba(8,12,20,.9);color:var(--fg);border:1px solid var(--line);
+    border-radius:12px;padding:11px 13px;font:inherit;transition:border-color .15s, box-shadow .15s}
+  #input:focus{border-color:rgba(120,160,255,.55);box-shadow:0 0 0 3px rgba(91,141,239,.12)}
+  button{font:inherit;color:var(--fg);background:rgba(30,36,46,.9);border:1px solid var(--line);
+    border-radius:10px;padding:8px 12px;cursor:pointer;transition:border-color .15s, background .15s}
+  button:hover:not(:disabled){border-color:rgba(120,160,255,.45)}
+  button:disabled{opacity:.45;cursor:default}
+  .iconbtn{padding:9px 11px;font-size:15px;line-height:1}
+  .iconbtn.on{background:linear-gradient(135deg,rgba(94,234,212,.22),rgba(91,141,239,.22));
+    border-color:rgba(94,234,212,.45);color:#d9fff8}
+  #mic.rec{border-color:var(--red);color:#ffb4b4;animation:pulse 1s infinite}
+  #send{padding:11px 18px;font-weight:700;
+    background:linear-gradient(135deg,rgba(91,141,239,.55),rgba(139,92,246,.5));
+    border-color:rgba(120,160,255,.4)}
+  .hidden{display:none}
+  ::-webkit-scrollbar{width:9px;height:9px}
+  ::-webkit-scrollbar-thumb{background:rgba(120,160,255,.18);border-radius:9px}
+  ::-webkit-scrollbar-thumb:hover{background:rgba(120,160,255,.32)}
+  ::-webkit-scrollbar-track{background:transparent}
+</style>
+</head>
+<body>
+<div id="app">
+
+  <aside id="sidebar">
+    <div class="brand">
+      <div class="logo"></div>
+      <div><h1>ONYX</h1><small>windows agent</small></div>
+    </div>
+    <button id="new-chat">＋ New chat</button>
+    <div id="chat-list"></div>
+    <div class="side-foot">
+      <button id="voice-out" class="iconbtn" title="Speak replies">🔊</button>
+      <button id="ctl" class="iconbtn on" title="Desktop control — Esc Esc Esc stops it">🖱</button>
+      <span class="hint">Ctrl+Alt+O</span>
+    </div>
+  </aside>
+
+  <section id="main">
+    <header>
+      <div id="chat-title">New chat</div>
+      <div id="mode">
+        <button data-mode="agent" class="on">Agent</button>
+        <button data-mode="chat">Chat</button>
+      </div>
+      <div class="spacer"></div>
+      <div id="dot"></div>
+      <div id="status">connecting…</div>
+    </header>
+
+    <main id="log"></main>
+
+    <div id="approval" class="hidden">
+      <div class="ap-head">
+        <span id="ap-tier" class="tier orange">ORANGE</span>
+        <span id="ap-title" class="ap-title">Approval needed</span>
+      </div>
+      <div id="ap-body" class="ap-body"></div>
+      <div id="ap-hint" class="ap-hint"></div>
+      <div id="ap-confirm-wrap" class="hidden">
+        <input id="ap-confirm" autocomplete="off" spellcheck="false" placeholder="type CONFIRM" />
+      </div>
+      <div class="ap-actions">
+        <button id="ap-deny">Deny</button>
+        <button id="ap-approve">Approve</button>
+      </div>
+    </div>
+
+    <footer>
+      <div id="chips"></div>
+      <form id="composer">
+        <button type="button" id="attach" class="iconbtn" title="Attach a file">📎</button>
+        <textarea id="input" rows="1" placeholder="Ask Onyx to do something…"></textarea>
+        <button type="button" id="mic" class="iconbtn" title="Voice input">🎤</button>
+        <button id="send" type="submit">Send</button>
+      </form>
+      <input id="file" type="file" multiple class="hidden" />
+    </footer>
+  </section>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var T = window.__TAURI__;
+  function $(id) { return document.getElementById(id); }
+
+  var logEl = $("log"), form = $("composer"), input = $("input"), sendBtn = $("send");
+  var dot = $("dot"), statusEl = $("status"), panel = $("approval");
+  var apTier = $("ap-tier"), apTitle = $("ap-title"), apBody = $("ap-body"), apHint = $("ap-hint");
+  var apConfirmWrap = $("ap-confirm-wrap"), apConfirm = $("ap-confirm");
+  var apApprove = $("ap-approve"), apDeny = $("ap-deny");
+  var chatList = $("chat-list"), chatTitle = $("chat-title"), newChatBtn = $("new-chat");
+  var micBtn = $("mic"), voiceBtn = $("voice-out"), attachBtn = $("attach"), fileInput = $("file");
+  var ctlBtn = $("ctl");
+  var chips = $("chips");
+  var modeBtns = document.querySelectorAll("#mode button");
+
+  var chats = [], currentId = null, mode = "agent", voiceOut = false;
+  var busy = false, listening = false;
+  var pendingId = null, pendingTier = "";
+  var lastAssistant = "", pendingFiles = [];
+
+  function scrollDown() { logEl.scrollTop = logEl.scrollHeight; }
+
+  function add(cls, text) {
+    var n = document.createElement("div");
+    n.className = cls;
+    n.textContent = text;
+    logEl.appendChild(n);
+    scrollDown();
+    return n;
+  }
+
+  function clamp(s, n) {
+    s = String(s == null ? "" : s);
+    return s.length > n ? s.slice(0, n) + "\n… (" + (s.length - n) + " more chars)" : s;
+  }
+
+  function fmtArgs(a) {
+    if (a == null) return "";
+    if (typeof a === "string") return a;
+    try { return JSON.stringify(a); } catch (e) { return String(a); }
+  }
+
+  function setStatus(text, state) {
+    statusEl.textContent = text;
+    dot.className = state || "";
+  }
+
+  function send(payload) {
+    if (!T) return Promise.reject(new Error("not inside the Onyx window"));
+    return T.core.invoke("bridge_send", { payload: payload });
+  }
+
+  /* ---------------- sidebar ---------------- */
+  function renderChats() {
+    chatList.textContent = "";
+    if (!chats.length) {
+      var e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = "No saved chats yet";
+      chatList.appendChild(e);
+      return;
+    }
+    chats.forEach(function (c) {
+      var row = document.createElement("div");
+      row.className = "chat-item" + (c.id === currentId ? " active" : "");
+
+      var name = document.createElement("div");
+      name.className = "chat-name";
+      name.textContent = c.title || "Untitled";
+      name.title = c.title || "";
+      row.appendChild(name);
+
+      var ren = document.createElement("button");
+      ren.className = "icon";
+      ren.textContent = "✎";
+      ren.title = "Rename";
+      ren.addEventListener("click", function (ev) { ev.stopPropagation(); startRename(row, c); });
+      row.appendChild(ren);
+
+      var del = document.createElement("button");
+      del.className = "icon";
+      del.textContent = "✕";
+      del.title = "Delete";
+      del.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        send({ type: "delete_chat", id: c.id });
+      });
+      row.appendChild(del);
+
+      row.addEventListener("click", function () { send({ type: "switch_chat", id: c.id }); });
+      chatList.appendChild(row);
+    });
+  }
+
+  function startRename(row, c) {
+    var old = row.querySelector(".chat-name");
+    if (!old) return;
+    var inp = document.createElement("input");
+    inp.className = "rename";
+    inp.value = c.title || "";
+    row.replaceChild(inp, old);
+    inp.focus();
+    inp.select();
+
+    var done = false;
+    function finish(save) {
+      if (done) return;
+      done = true;
+      if (save && inp.value.trim()) {
+        send({ type: "rename_chat", id: c.id, title: inp.value.trim() });
+      }
+      renderChats();
+    }
+    inp.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") finish(true);
+      if (e.key === "Escape") finish(false);
+    });
+    inp.addEventListener("blur", function () { finish(true); });
+  }
+
+  function renderHistory(items) {
+    logEl.textContent = "";
+    (items || []).forEach(function (m) {
+      add(m.role === "user" ? "msg user" : "msg bot", m.content || "");
+    });
+  }
+
+  /* ---------------- approvals ---------------- */
+  function openApproval(ev) {
+    pendingId = ev.id;
+    pendingTier = String(ev.tier || "orange").toLowerCase();
+    var isRed = pendingTier === "red";
+    var a = ev.args || ev.arguments || null;
+    var body = ev.command || ev.detail || ev.description || ev.preview || "";
+    if (!body && a) body = a.command ? a.command : fmtArgs(a);
+
+    panel.classList.remove("hidden");
+    panel.classList.toggle("red", isRed);
+    apTier.className = "tier " + pendingTier;
+    apTier.textContent = pendingTier.toUpperCase();
+    apTitle.textContent = ev.title || ev.summary || ev.tool || ev.name || "Approval needed";
+    apBody.textContent = body;
+    apBody.classList.toggle("hidden", !body);
+
+    apConfirmWrap.classList.toggle("hidden", !isRed);
+    apConfirm.value = "";
+    apApprove.disabled = isRed;
+    apHint.textContent = (ev.reason ? "Why: " + ev.reason + "  ·  " : "") + (isRed
+      ? "This is destructive. Type CONFIRM to unlock Approve."
+      : "Onyx wants to change something on this PC.");
+
+    setStatus("waiting for your decision…", "busy");
+    if (isRed) apConfirm.focus(); else apApprove.focus();
+  }
+
+  function closeApproval() {
+    pendingId = null;
+    pendingTier = "";
+    panel.classList.add("hidden");
+  }
+
+  function decide(ok) {
+    if (pendingId === null) return;
+    var id = pendingId;
+    var word = pendingTier === "red" ? apConfirm.value.trim().toUpperCase() : "";
+    if (ok && pendingTier === "red" && word !== "CONFIRM") return;
+    closeApproval();
+    add("sys", ok ? "Approved." : "Denied.");
+    send({ type: "approval", id: id, ok: ok, confirm: word }).catch(function (e) {
+      add("msg err", "Could not send decision: " + e);
+    });
+  }
+
+  /* ---------------- files ---------------- */
+  function renderChips() {
+    chips.textContent = "";
+    pendingFiles.forEach(function (f, i) {
+      var c = document.createElement("div");
+      c.className = "chip";
+      var s = document.createElement("span");
+      s.textContent = f.name;
+      c.appendChild(s);
+      var x = document.createElement("button");
+      x.textContent = "✕";
+      x.addEventListener("click", function () {
+        pendingFiles.splice(i, 1);
+        renderChips();
+      });
+      c.appendChild(x);
+      chips.appendChild(c);
+    });
+  }
+
+  /* ---------------- events ---------------- */
+  function handle(ev) {
+    if (!ev || !ev.type) return;
+    switch (ev.type) {
+      case "ready":
+        setStatus("ready", "on");
+        break;
+      case "status":
+        setStatus(ev.text || "working…", "busy");
+        break;
+      case "assistant":
+        lastAssistant = ev.text || "";
+        add("msg bot", lastAssistant);
+        break;
+      case "tool_call":
+        add("tool", "→ " + (ev.name || ev.tool || "tool") +
+          (fmtArgs(ev.args || ev.arguments) ? "  " + clamp(fmtArgs(ev.args || ev.arguments), 300) : ""));
+        break;
+      case "tool_result": {
+        var bad = ev.ok === false;
+        var out = ev.output != null ? ev.output : (ev.text != null ? ev.text : (ev.result != null ? ev.result : ""));
+        add("tool " + (bad ? "bad" : "ok"),
+          (bad ? "✗ " : "✓ ") + (ev.name || ev.tool || "tool") + (out ? "\n" + clamp(out, 900) : ""));
+        break;
+      }
+      case "approval_request":
+        openApproval(ev);
+        break;
+      case "conversation":
+        currentId = ev.id;
+        chatTitle.textContent = ev.title || "New chat";
+        if (ev.history) renderHistory(ev.history);
+        renderChats();
+        break;
+      case "conversations":
+        chats = ev.items || [];
+        renderChats();
+        break;
+      case "control":
+        ctlBtn.classList.toggle("on", !!ev.enabled);
+        add("sys", ev.enabled ? "Desktop control ON." : "Desktop control OFF — click 🖱 to re-enable.");
+        break;
+      case "error":
+        add("msg err", ev.text || "Unknown error");
+        break;
+      case "done":
+        busy = false;
+        sendBtn.disabled = false;
+        if (pendingId === null) setStatus("ready", "on");
+        if (voiceOut && lastAssistant) send({ type: "speak", text: lastAssistant }).catch(function () {});
+        lastAssistant = "";
+        break;
+      case "speaking":
+        setStatus("speaking…", "busy");
+        break;
+      case "speak_done":
+        setStatus("ready", "on");
+        break;
+      case "listening":
+        micBtn.classList.add("rec");
+        setStatus("listening…", "busy");
+        break;
+      case "listen_result":
+        micBtn.classList.remove("rec");
+        listening = false;
+        setStatus("ready", "on");
+        if (ev.ok && ev.text) {
+          input.value += (input.value ? " " : "") + ev.text;
+          autoGrow();
+          input.focus();
+        } else if (ev.error) {
+          add("sys", "Voice input: " + clamp(ev.error, 200));
+        } else {
+          add("sys", "Heard nothing — try again.");
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  /* ---------------- composer ---------------- */
+  function autoGrow() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 150) + "px";
+  }
+
+  function submit() {
+    var text = input.value.trim();
+    if (!text && !pendingFiles.length) return;
+    if (busy) return;
+
+    busy = true;
+    sendBtn.disabled = true;
+
+    var full = text;
+    if (pendingFiles.length) {
+      full += pendingFiles.map(function (f) {
+        return "\n\n--- attached file: " + f.name + " ---\n" + f.text;
+      }).join("");
+    }
+
+    add("msg user", text + (pendingFiles.length ? "\n📎 " + pendingFiles.map(function (f) { return f.name; }).join(", ") : ""));
+    pendingFiles = [];
+    renderChips();
+    input.value = "";
+    autoGrow();
+    setStatus("thinking…", "busy");
+    lastAssistant = "";
+
+    send({ type: "message", text: full, mode: mode }).catch(function (e) {
+      add("msg err", "Bridge error: " + e);
+      busy = false;
+      sendBtn.disabled = false;
+      setStatus("error", "");
+    });
+  }
+
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    submit();
+  });
+
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      submit();
+    }
+  });
+
+  input.addEventListener("input", autoGrow);
+
+  apConfirm.addEventListener("input", function () {
+    apApprove.disabled = apConfirm.value.trim().toUpperCase() !== "CONFIRM";
+  });
+
+  apApprove.addEventListener("click", function () { decide(true); });
+  apDeny.addEventListener("click", function () { decide(false); });
+
+  newChatBtn.addEventListener("click", function () {
+    if (busy) return;
+    send({ type: "new_chat" });
+    currentId = null;
+    chatTitle.textContent = "New chat";
+    logEl.textContent = "";
+    renderChats();
+  });
+
+  Array.prototype.forEach.call(modeBtns, function (b) {
+    b.addEventListener("click", function () {
+      mode = b.getAttribute("data-mode");
+      Array.prototype.forEach.call(modeBtns, function (x) { x.classList.toggle("on", x === b); });
+      add("sys", mode === "agent" ? "Agent mode — all tools enabled." : "Chat mode — web only, no PC access.");
+    });
+  });
+
+  voiceBtn.addEventListener("click", function () {
+    voiceOut = !voiceOut;
+    voiceBtn.classList.toggle("on", voiceOut);
+    add("sys", voiceOut ? "Voice replies on." : "Voice replies off.");
+  });
+
+  micBtn.addEventListener("click", function () {
+    if (listening) return;
+    listening = true;
+    micBtn.classList.add("rec");
+    send({ type: "listen", seconds: 8 }).catch(function () {
+      listening = false;
+      micBtn.classList.remove("rec");
+    });
+  });
+
+  ctlBtn.addEventListener("click", function () {
+    var on = !ctlBtn.classList.contains("on");
+    ctlBtn.classList.toggle("on", on);
+    send({ type: "control", enabled: on });
+  });
+
+  attachBtn.addEventListener("click", function () { fileInput.click(); });
+
+  fileInput.addEventListener("change", function () {
+    var files = Array.prototype.slice.call(fileInput.files || []);
+    files.forEach(function (f) {
+      if (f.size > 300000) {
+        pendingFiles.push({ name: f.name, text: "(file too large: " + Math.round(f.size / 1024) + " KB)" });
+        renderChips();
+        return;
+      }
+      f.text().then(function (t) {
+        pendingFiles.push({ name: f.name, text: t.slice(0, 20000) });
+        renderChips();
+      }).catch(function () {
+        pendingFiles.push({ name: f.name, text: "(could not read this file)" });
+        renderChips();
+      });
+    });
+    fileInput.value = "";
+  });
+
+  if (!T) {
+    add("sys", "Not running inside the Onyx window. Start it with: cd src-tauri → cargo run");
+    setStatus("no bridge", "");
+    return;
+  }
+
+  T.event.listen("onyx", function (e) { handle(e.payload); });
+  setStatus("connecting…", "");
+  add("sys", "Onyx ready. Green runs, orange asks, red needs CONFIRM.");
+})();
+</script>
+</body>
+</html>
